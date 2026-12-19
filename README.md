@@ -1,92 +1,97 @@
 <img width="1642" height="845" alt="image" src="https://github.com/user-attachments/assets/a5ecb959-31c3-43c2-8455-b6008b5664f5" />
 
-# Vulkan 1.3 GPU-Driven Voxel Terrain Renderer
+# Vulkan 1.3 GPU-Driven Voxel Terrain Engine
 
-A real-time, **GPU-driven voxel terrain engine** built from scratch in C++ and Vulkan 1.3. This project moves procedural terrain generation, chunk streaming, visibility culling, and draw command submission off the CPU and onto the GPU—documenting every architectural trade-off, memory alignment bug, and performance benchmark across a 10-part engineering devlog.
+A real-time **GPU-driven voxel terrain engine** built from scratch in C++ and Vulkan 1.3.  
+Procedural terrain generation, chunk streaming, visibility culling, and draw command submission all run on the GPU using Compute Shaders and Indirect Drawing.
 
-> **Platform Status:** Developed and benchmarked on **Windows**. Linux / WSL2 builds are currently **unverified** (not yet tested for cross-platform parity).
-
----
-
-## Performance & Engineering Highlights
-
-| Metric / Milestone | Before | After | Key Technique |
-| :--- | :--- | :--- | :--- |
-| **Core Pipeline Throughput** | ~700 FPS (~1.43 ms) | **~1,400 FPS (~0.71 ms)** | Offloaded terrain generation to Compute Shaders + Indirect Draw (~50% frame time reduction) |
-| **GPU Frustum Culling** *(22×22×22 grid)* | 1,331 Draw Calls | **256 Draw Calls** | Compute shader frustum culling + `vkCmdDrawIndexedIndirectCount` (**-80.8% draw calls**, **+100–150 FPS**) |
-| **Chunk Streaming Stutter** *(17×17×17 grid)* | Single-frame hitch (~786K tris) | **Zero-stall streaming** | Time-sliced 3×3×3 batch dispatches (216 frames, ~0.1s) + Front/Back double-buffered swap |
-| **Hardware Ray Query Shadows** *(Experimental)* | Rasterized baseline | ~50 FPS *(8×4×8 grid)* | `VK_KHR_ray_query` + indirect BLAS builds; documented as an experimental branch due to frame-time cost |
+> **Platform Status:** Developed and tested on **Windows** (NVIDIA RTX 5070). Linux / WSL2 builds have not been tested yet.
 
 ---
 
-## Key Technical Decisions & Architectural Evolution
+## Measured Performance
 
-The engine went through multiple architectural iterations as requirements shifted from static/batch terrain rendering toward incremental chunk streaming and hardware ray tracing. Below separates the **current design** from earlier approaches that were **superseded or rejected**.
+Benchmarked via C++ `std::chrono` frame-time logs and verified in RenderDoc.
 
-### 1. Current Architecture: Fixed-Slot 3D Buffer & `vkCmdDrawIndirect`
-- **In-Place Incremental Streaming (`mod3D`):** Replaced full-volume terrain rebuilds with a 3D modulo (`mod3D`) spatial ring buffer and **Fixed-Slot VRAM allocation**. Each chunk owns a deterministic slot in `ChunkMetaData` tracked with `ACTIVE` / `DIRTY` state, allowing only newly entered chunks to be regenerated in place without stalls.
-- **Move to Non-Indexed `vkCmdDrawIndirect`:** Switched from `vkCmdDrawIndexedIndirect` to `vkCmdDrawIndirect` (`VkDrawIndirectCommand` stored per chunk). Because Marching Cubes outputs unshared per-cell triangle geometry, dropping the redundant index buffer reduced memory overhead and simplified fixed-slot vertex addressing.
+| Feature / Test Case | Grid Size | Before | After | Key Optimization |
+| :--- | :--- | :--- | :--- | :--- |
+| **Incremental Chunk Streaming** *(Current)* | `22×8×22` (3,872 chunks) | Rebuilding full volume on movement | **1,289–1,468 FPS** *(0.68–0.78 ms)* | Fixed-Slot 3D ring buffer (`safeMod3D`) regenerates only newly entered chunks |
+| **GPU Frustum Culling** | `22×22×22` | 650–825 FPS *(1.21–1.54 ms)*, **1,331 draw calls** | **945–974 FPS** *(1.03–1.06 ms)*, **256 draw calls** | Compute frustum culling + `vkCmdDrawIndexedIndirectCount` (**-80.8% draw calls**) |
+| **Time-Sliced Batching** *(Earlier Prototype)* | `17×17×17` (~786K tris) | Single-frame stutter on movement | **Stutter-free streaming** *(1,700–1,800 FPS, ~0.1s per full rebuild)* | Split rebuilds into 216 `3×3×3` batches with Front/Back double buffers |
+| **Inline Ray Query Shadows** *(Experimental)* | `8×4×8` | Rasterized baseline | **~50 FPS** | Per-chunk indirect BLAS + TLAS + `rayQueryEXT` shadows |
 
-### 2. Superseded & Rejected Approaches (Why They Were Replaced)
-- **Superseded — Time-Sliced Full Rebuilds & Front/Back Double Buffering (Part 6):**
-  - *Original Problem:* Dispatching a `17×17×17` volume (~786,080 triangles) in one frame caused severe hitches. Splitting work into `3×3×3` batches across 216 frames into a Back Buffer and swapping (`std::swap`) with the Front Buffer eliminated stalls at the time, alongside replacing CPU readback (`vmaMapMemory` + `vmaInvalidateAllocation`) with a GPU-side `atomicAdd` offset allocator.
-  - *Why Retired:* Rebuilding the entire volume on movement did not scale cleanly to incremental per-chunk updates or persistent per-chunk BLAS ownership, so it was replaced by the in-place Fixed-Slot Ring Buffer.
-- **Rejected — Prefix Sum Compaction (Part 8):**
-  - *Trade-Off:* Evaluated Prefix Sum compaction to eliminate VRAM padding inside fixed slots. However, shifting `firstVertex` offsets on every update invalidated already-generated `ACTIVE` chunks and introduced multi-pass scan / synchronization complexity. Fixed-Slot allocation was chosen for predictable, stall-free streaming.
+---
 
-### 3. GPU Frustum Culling & `std140` UBO Packing (Part 7)
-- Implemented view-space bounding-sphere frustum culling in a Compute Shader using normalized frustum plane normals and `atomicAdd` draw compaction, cutting visible draw calls from **1,331 → 256** on a `22×22×22` chunk test scene (+100–150 FPS gain).
-- Explicitly packed `std140` uniform structs to 16-byte boundaries to avoid GLSL layout/padding mismatches.
+## Current Architecture
 
-### 4. Experimental Study: Hardware Ray Tracing & Inline Ray Query (Part 9–10)
+1. **GPU Procedural Generation:**  
+   Compute shaders (`8×8×8` workgroups, each thread looping `4×4×4` to cover a `32³` chunk) evaluate **2D multi-octave Perlin Noise (fBm)** into a 3D density field (`surfaceY - pos.y`) and extract mesh geometry with **Marching Cubes**. Height-based terrain colors (ground, grass, rock, snow) are blended in the fragment shader using `smoothstep` and `mix`.
+2. **Fixed-Slot 3D Ring Buffer:**  
+   Each chunk maps to a fixed VRAM region (`firstVertex = chunkID * 25000`) using a negative-safe 3D modulo (`safeMod3D`). A `prevCordBuffer` stores each slot's last world coordinate so unchanged chunks return early and only newly entered chunks rebuild in place.
+3. **Non-Indexed `vkCmdDrawIndirect` & `ChunkMetaData`:**  
+   Each chunk owns a `ChunkMetaData` entry holding its `VkDrawIndirectCommand`, AABB bounds, `chunkID`, and `ACTIVE (1u) | DIRTY (2u)` bitflags. Because Marching Cubes outputs unshared triangles, switching from indexed drawing to `vkCmdDrawIndirect` eliminates the redundant index buffer and simplifies fixed-slot addressing.
+4. **Modern Vulkan 1.3 Pipeline:**  
+   Uses **Buffer Device Address (BDA)** via Push Constants instead of heavy descriptor bindings, **Dynamic Rendering** (`vkCmdBeginRendering`), and **Synchronization2** (`vkCmdPipelineBarrier2`) to synchronize Compute-to-Graphics stages on a shared queue.
+
+---
+
+## Engineering Trade-Offs & Architectural Evolution
+
+The engine went through multiple iterations as requirements shifted from static batch rendering toward incremental chunk streaming and hardware ray tracing.
+
+### 1. Cutting `atomicAdd` Contention with Shared Memory
+- **Problem:** Executing a global `atomicAdd` on the indirect command buffer per voxel caused threads to stall waiting on each other.
+- **Solution:** Accumulated triangle counts per workgroup inside `shared uint groupTriangleCount`, then executed **a single global `atomicAdd` per workgroup** from `gl_LocalInvocationIndex == 0`.
+
+### 2. Moving from Front/Back Double Buffering to a Fixed-Slot Ring Buffer
+- **Earlier Design:** Rebuilding a `17×17×17` grid (~786,080 triangles) in one frame caused severe hitches. Splitting work into 216 `3×3×3` batches into a Back Buffer and swapping (`std::swap`) with the Front Buffer eliminated stuttering, and replacing CPU readback (`vmaMapMemory` + `vmaInvalidateAllocation`) with a GPU-side `atomicAdd` offset allocator removed CPU stalls.
+- **Why Replaced:** Appending all chunks into one shared buffer via `atomicAdd` interleaved vertices in arbitrary thread completion order, losing per-chunk ownership. That blocked per-chunk incremental updates and per-chunk Ray Tracing BLAS builds, leading to the current **Fixed-Slot 3D Ring Buffer**.
+
+### 3. Why Prefix Sum Compaction Was Prototyped and Dropped
+- **Goal:** Fixed-Slot memory leaves unused VRAM when a chunk has few or zero triangles. I prototyped tight vertex packing using Prefix Sum (`voxel_count.comp` → Prefix Sum → vertex write).
+- **What Was Built:** Implemented both a **CPU Prefix Sum** pass and a **GPU shared-memory Prefix Sum** (`shared uint temp[1024]` parallel scan).
+- **Why Dropped:**
+  1. **Broke incremental streaming:** Whenever one chunk changed vertex count, packed `firstVertex` offsets shifted for subsequent chunks—corrupting untouched chunks that were skipped.
+  2. **Disproportionate complexity:** The CPU pass introduced CPU-GPU sync stalls, while scaling the GPU scan beyond the 1,024-thread single-workgroup limit required multiple additional scan shaders and barriers. Fixed-Slot memory delivered much higher stability and frame rates.
+
+### 4. GPU Frustum Culling & `std140` Packing
+- Tested chunk bounding spheres against normalized view-space frustum plane normals in a Compute Shader and compacted visible draw commands via `atomicAdd` into `vkCmdDrawIndexedIndirectCount`.
+- Reduced visible draw calls from **1,331 → 256** on a `22×22×22` scene (+100–150 FPS) and explicitly grouped `std140` UBO fields into 16-byte rows to avoid GLSL padding bugs.
+
+### 5. Experimental Hardware Ray Tracing
 - Enabled `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, and `VK_KHR_deferred_host_operations`.
-- Built per-dirty-chunk **BLAS** structures using `vkCmdBuildAccelerationStructuresIndirectKHR` (handling Vulkan's 256-byte scratch buffer alignment via `(rawScratch + 255ULL) & ~255ULL`) and assembled a world **TLAS** referencing per-chunk BLAS device addresses.
-- Implemented inline fragment-shader shadow rays (`rayQueryEXT`). Profiling showed performance dropping to ~50 FPS on an `8×4×8` grid, so ray tracing is documented as an experimental study rather than the default rendering path.
-
-### 5. Debugging & Verification
-- Used **RenderDoc** frame captures to diagnose Push Constant alignment bugs (`alignas(16)`), inspect SSBO/BDA memory, and verify indirect draw command buffers.
-- Tracked frame-time and FPS changes across iterations using high-resolution C++ `std::chrono` terminal benchmarks.
-
+- Built per-dirty-chunk **BLAS** structures indirectly (`vkCmdBuildAccelerationStructuresIndirectKHR`), assembled a world **TLAS**, and traced inline shadow rays in the fragment shader (`rayQueryEXT`).
+- **Outcome:** Shadows functioned accurately, but frame rate dropped to ~50 FPS on an `8×4×8` grid. Kept as an experimental study rather than the default path pending further BVH update optimization.
 
 ---
 
-## Engineering Devlog (10-Part Series)
+## Some Low-Level Debugging Highlights
 
-Full implementation details, RenderDoc captures, and troubleshooting notes are documented chronologically on Velog:
+- **Push Constant Alignment Corruption (RenderDoc):** Passing an unaligned struct produced `nan` matrix values and invalid buffer addresses (`0x0000000000000001`). Inspected the raw Push Constant byte layout in RenderDoc, fixed alignment (`alignas(16)`), and split Compute and Graphics Push Constants into separate minimal structs.
 
-(Velog Language: Korean)
-
-1. [Part 1: Marching Cubes Algorithm Implementation](https://velog.io/@lim73011968/Vulkan-Terrain-Engine-Part1-Marching-Cube-algorithm-implementation) — Core iso-surface extraction from scalar density fields.
-2. [Part 2: Perlin Noise Implementation](https://velog.io/@lim73011968/Vulkan-Terrain-Engine-Part-2-Perlin-Noise-implementation) — 3D procedural noise for natural voxel terrain.
-3. [Part 3: Compute Shader Set Up](https://velog.io/@lim73011968/Vulkan-Terrain-Engine-Part-3-Compute-Shader-Set-Up) — Vulkan 1.3 BDA, Push Constants, `vkCmdPipelineBarrier2`, RenderDoc alignment debugging, and initial Indirect Draw.
-4. [Part 4: Compute Shader Chunking](https://velog.io/@lim73011968/Vulkan-Terrain-Engine-Part-4-Compute-Shader-Chunking) — Parallelizing terrain chunk generation across GPU workgroups.
-5. [Part 5: Texturing / Vertex Color Interpolation](https://velog.io/@lim73011968/Vulkan-Terrain-Engine-Part-5Texturing) — Height-based shading and surface color blending.
-6. [Part 6: Multi-Draw Indirect (MDI)](https://velog.io/@lim73011968/Vulkan-Terrain-Engine-Part-6-Multi-Draw-Indirect) — Stutter elimination via time-sliced batching, front/back buffer swapping, and GPU-side dynamic `firstIndex` allocation.
-7. [Part 7: Frustum Culling](https://velog.io/@lim73011968/Vulkan-Terrain-Engine-Part-7-Frustum-and-Occlusion-Culling) — GPU-side frustum culling, `vkCmdDrawIndexedIndirectCount` compaction (1,331 → 256 draw calls), and `std140` alignment.
-8. [Part 8: Prefix Sum, Fixed Memory, and Individual Chunk](https://velog.io/@lim73011968/Vulkan-Terrain-Engine-Part-8-Prefix-Sum-and-Individual-Chunk) — Trade-off analysis between GPU Prefix Sum and `mod3D` fixed-slot ring-buffer streaming.
-9. [Part 9: Ray Tracing (Part 1)](https://velog.io/@lim73011968/Vulkan-Terrain-Engine-Part-9-Ray-Tracing-Part1) — BLAS/TLAS architecture, Vulkan extension setup, and 256-byte scratch buffer alignment debugging.
-10. [Part 10: Ray Tracing (Part 2)](https://velog.io/@lim73011968/Vulkan-Terrain-Engine-Part-10-Ray-Tracing-Part2) — Indirect BLAS updates for dirty chunks, `rayQueryEXT` inline shadows, and performance post-mortem.
+- **Negative Modulo Bug in GLSL (`safeMod3D`):** Computing ring-buffer IDs with `((v % m) + m) % m` broke on negative chunk coordinates (e.g., `-1` implicitly converted against unsigned `22u` yielded `4,294,967,295 % 22 = 9` instead of `21`). Fixed with float-based Euclidean modulo: `ivec3(c - d * floor(c / d))`.
+- **256-Byte Ray Tracing Scratch Buffer Alignment:** Hit Vulkan Validation Layer error `VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03718` (`0x305d33a04` not 256-byte aligned). Resolved by padding scratch allocation by `+256` bytes and aligning the device address via `(rawScratch + 255ULL) & ~255ULL`.
+- **Host-to-GPU Cache Visibility:** Flushed initial CPU-side writes to `prevCordBuffer` and `ChunkMetaData` explicitly with `vmaFlushAllocation` and synchronized with a `VK_PIPELINE_STAGE_HOST_BIT` → `VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT` pipeline barrier.
 
 ---
 
-## Tech Stack & Dependencies
+## Tech Stack
 
-* **Languages:** C++, GLSL
-* **Graphics API:** Vulkan 1.3 (Compute Shaders, Synchronization2, Buffer Device Address, Multi-Draw Indirect Count, Ray Query / Acceleration Structures)
-* **Libraries:** `vk-bootstrap`, Vulkan Memory Allocator (`VMA`), `SDL`, `GLM`, `fmt`
-* **Tools:** RenderDoc, Vulkan Validation Layers, NVIM
+- **Languages:** C++, GLSL
+- **Graphics API:** Vulkan 1.3 (Dynamic Rendering, Compute Shaders, Synchronization2, Buffer Device Address, Indirect / Indirect Count Draw, Ray Query & Acceleration Structures)
+- **Libraries:** `vk-bootstrap`, Vulkan Memory Allocator (`VMA`), `SDL`, `GLM`, `Dear ImGui`, `fmt`
+- **Tools:** RenderDoc, Vulkan Validation Layers, CMake, Neovim
 
 ---
 
 ## Planned Next Steps
 
-* **Lightweight Flight Simulation Mode:** Adding flight controls, real-time AGL (Above Ground Level) terrain height queries, and collision detection to stress-test high-speed chunk streaming.
-* **Cross-Platform Verification:** Auditing CMake paths, shader compilation, and Vulkan extension fallbacks for Linux builds.
+- **Lightweight Flight Simulation Mode:** Adding flight controls, real-time AGL (Above Ground Level) terrain height queries, and collision detection to stress-test high-speed chunk streaming.
+- **Linux Build Verification:** Auditing CMake paths, shader loading, and Vulkan extension fallbacks on Linux.
 
 ---
 
 ## Author
 
-**Chan Lim** — B.S. Computer Science Student @ Dankook University
-* **GitHub:** [@ChanLim2004-PC](https://github.com/ChanLim2004-PC)
-* **Devlog:** [Velog (@lim73011968)](https://velog.io/@lim73011968/posts)
+**Chan Lim** — B.S. Computer Science Student @ Dankook University  
+**GitHub:** [@ChanLim2004-PC](https://github.com/ChanLim2004-PC)
