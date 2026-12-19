@@ -58,6 +58,10 @@ The engine went through multiple iterations as requirements shifted from static 
 - Tested chunk bounding spheres against normalized view-space frustum plane normals in a Compute Shader and compacted visible draw commands via `atomicAdd` into `vkCmdDrawIndexedIndirectCount`.
 - Reduced visible draw calls from **1,331 → 256** on a `22×22×22` scene (+100–150 FPS) and explicitly grouped `std140` UBO fields into 16-byte rows to avoid GLSL padding bugs.
 
+| Without Culling (1,331 Draw Calls) | With Culling (256 Draw Calls) |
+| :---: | :---: |
+| <img height="286" alt="Without Culling - 1,331 Draw Calls" src="https://github.com/user-attachments/assets/c2108f0c-3674-4e21-9585-9a90ff95e19a" /> | <img height="286" alt="With Culling - 256 Draw Calls" src="https://github.com/user-attachments/assets/de0128a3-f8b3-4547-8eef-9619d46e1d04" /> |
+
 ### 5. Experimental Hardware Ray Tracing
 - Enabled `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, and `VK_KHR_deferred_host_operations`.
 - Built per-dirty-chunk **BLAS** structures indirectly (`vkCmdBuildAccelerationStructuresIndirectKHR`), assembled a world **TLAS**, and traced inline shadow rays in the fragment shader (`rayQueryEXT`).
